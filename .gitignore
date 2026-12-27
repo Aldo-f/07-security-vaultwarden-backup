@@ -11,4 +11,10 @@ graphify-out/cache/
 
 # OS
 .DS_Store
-Thumbs.db
+Thumbs.db.omo/
+graphify-out/
+__pycache__/
+*.db
+backups/
+seafile-data/
+.specify/
