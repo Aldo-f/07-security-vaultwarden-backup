@@ -1,0 +1,10 @@
+.env
+*.log
+docs/
+graphify-out/
+.git/
+mkdocs.yml
+install.sh
+vaultwarden-backup-retry.sh
+AGENTS.md
+.env.example

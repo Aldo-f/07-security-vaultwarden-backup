@@ -1,0 +1,131 @@
+#!/bin/bash
+# vaultwarden-google-drive-backup
+# Automated daily encrypted Vaultwarden vault export to Google Drive with GFS retention
+#
+# Usage: ./vaultwarden-backup.sh
+# Requires: python3, rclone configured for Google Drive (unless SKIP_UPLOAD=1), jq (for validation)
+# Runs on host (cron, .env file) or in k8s CronJob (env from Secret, SKIP_UPLOAD supported)
+
+set -euo pipefail
+
+# Ensure user bin dirs are in PATH (cron doesn't inherit the interactive shell PATH)
+export PATH="$HOME/.local/bin:$HOME/.nvm/versions/node/$(ls $HOME/.nvm/versions/node/ 2>/dev/null | tail -1)/bin:/usr/local/bin:/usr/bin:/bin:$PATH"
+
+PROJECT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+# ── Configuration ──
+# Load .env file if it exists (but don't fail if not)
+if [ -f "${PROJECT_DIR}/.env" ]; then
+    set -a
+    source "${PROJECT_DIR}/.env"
+    set +a
+fi
+
+# Compression settings (0 = off, 1 = on)
+USE_7Z="${USE_7Z:-0}"
+BACKUP_DIR="${BACKUP_DIR:-/mnt/HDD1/backups/vaultwarden}"
+REMOTE="${REMOTE:-google-drive:/key/vaultwarden}"
+RETENTION_DAYS="${RETENTION_DAYS:-7}"
+RETENTION_WEEKS="${RETENTION_WEEKS:-5}"
+RETENTION_MONTHS="${RETENTION_MONTHS:-12}"
+
+TIMESTAMP=$(date +%Y%m%d%H%M%S)
+log() { echo "[$(date '+%Y-%m-%d %H:%M:%S')] $*"; }
+
+# ── 1. Prerequisites check ──
+command -v python3 >/dev/null 2>&1 || { log "ERROR: 'python3' not found in PATH"; exit 1; }
+command -v jq >/dev/null 2>&1 || { log "ERROR: 'jq' not found in PATH (needed for validation)"; exit 1; }
+if [ "${SKIP_UPLOAD:-0}" != "1" ]; then
+    command -v rclone >/dev/null 2>&1 || { log "ERROR: 'rclone' not found in PATH"; exit 1; }
+fi
+# .env file required only when credentials are not already in the environment (k8s Secret)
+if [ -z "${BW_CLIENT_ID:-}" ] && [ ! -f "${PROJECT_DIR}/.env" ]; then
+    log "ERROR: BW_CLIENT_ID not set and no .env file at ${PROJECT_DIR}/.env"; exit 1
+fi
+mkdir -p "$BACKUP_DIR"
+
+# Ensure BW server URL is set for self-hosted Vaultwarden (override if missing)
+export BW_SERVER_URL="${BW_SERVER_URL:-https://vault.aldof.duckdns.org}"
+command -v bw >/dev/null 2>&1 && bw config server "$BW_SERVER_URL" >/dev/null 2>&1 || true
+
+[ -n "${BW_CLIENT_ID:-}" ] || { log "ERROR: BW_CLIENT_ID not set"; exit 1; }
+[ -n "${BW_CLIENT_SECRET:-}" ] || { log "ERROR: BW_CLIENT_SECRET not set"; exit 1; }
+python3 "${PROJECT_DIR}/export_vault.py" "$BACKUP_DIR/bitwarden_export_${TIMESTAMP}.json"
+chmod 600 "$BACKUP_DIR/bitwarden_export_${TIMESTAMP}.json"
+
+# Validate exported file: must be a non-empty JSON object with encrypted field set to true
+if [ ! -s "$BACKUP_DIR/bitwarden_export_${TIMESTAMP}.json" ]; then
+    log "ERROR: Exported file is empty"
+    exit 1
+fi
+if ! jq -e 'type == "object" and .encrypted == true' "$BACKUP_DIR/bitwarden_export_${TIMESTAMP}.json" >/dev/null 2>&1; then
+    log "ERROR: Exported file is not a valid encrypted JSON object"
+    exit 1
+fi
+
+# Preserve password for optional 7z compression; unset after upload
+BW_PASS_TEMP="$BW_PASSWORD"
+
+# ── 3. Optional 7z compression (AES-256, same master password) ──
+if [ "$USE_7Z" = "1" ]; then
+    command -v 7z >/dev/null 2>&1 || { log "ERROR: '7z' not found in PATH (USE_7Z=1)"; exit 1; }
+    log "Compressing with 7z (AES-256, master password)..."
+    7z a -tzip -mx5 -p"$BW_PASS_TEMP" \
+        "$BACKUP_DIR/bitwarden_export_${TIMESTAMP}.zip" \
+        "$BACKUP_DIR/bitwarden_export_${TIMESTAMP}.json" >/dev/null
+    # Verify the archive was created and is non-empty
+    if [ ! -s "$BACKUP_DIR/bitwarden_export_${TIMESTAMP}.zip" ]; then
+        log "ERROR: 7z archive is empty or failed"
+        exit 1
+    fi
+    chmod 600 "$BACKUP_DIR/bitwarden_export_${TIMESTAMP}.zip"
+    7z t -p"$BW_PASS_TEMP" "$BACKUP_DIR/bitwarden_export_${TIMESTAMP}.zip" >/dev/null || { log "ERROR: 7z integrity test failed"; exit 1; }
+    log "7z integrity verified"
+    # Remove the plain JSON — only the encrypted archive is uploaded
+    rm -f "$BACKUP_DIR/bitwarden_export_${TIMESTAMP}.json"
+    UPLOAD_FILE="$BACKUP_DIR/bitwarden_export_${TIMESTAMP}.zip"
+else
+    UPLOAD_FILE="$BACKUP_DIR/bitwarden_export_${TIMESTAMP}.json"
+fi
+
+# ── 4. Upload to Google Drive ──
+if [ "${SKIP_UPLOAD:-0}" = "1" ]; then
+    log "SKIP_UPLOAD=1 — local backup only: $UPLOAD_FILE"
+else
+    rclone copy "$UPLOAD_FILE" "$REMOTE"
+    log "Uploaded $UPLOAD_FILE to $REMOTE"
+fi
+
+# ── 4. Retention (GFS: 7 daily / 5 weekly / 12 monthly) ──
+# Local rotation (both .json and .zip)
+for ext in json zip; do
+    if ls "$BACKUP_DIR"/bitwarden_*.${ext} >/dev/null 2>&1; then
+        local_count=$(ls -1 "$BACKUP_DIR"/bitwarden_*.${ext} | wc -l)
+        if [ "$local_count" -gt "$RETENTION_DAYS" ]; then
+            ls -1rt "$BACKUP_DIR"/bitwarden_*.${ext} | head -n $((local_count - RETENTION_DAYS)) | xargs -r rm -f
+            log "Local rotation: removed $((local_count - RETENTION_DAYS)) old backup(s), keeping $RETENTION_DAYS daily"
+        fi
+    fi
+done
+
+# Remote rotation (remove older files, keep only RETENTION_DAYS)
+if [ "${SKIP_UPLOAD:-0}" != "1" ]; then
+for ext in json zip; do
+    if rclone ls "$REMOTE" 2>/dev/null | grep -q "bitwarden_.*\.$ext"; then
+        remote_count=$(rclone ls "$REMOTE" | grep "bitwarden_.*\.$ext" | wc -l)
+        if [ "$remote_count" -gt "$RETENTION_DAYS" ]; then
+            rclone ls "$REMOTE" | grep "bitwarden_.*\.$ext" | sort | head -n $((remote_count - RETENTION_DAYS)) | awk '{print $2}' | while read -r f; do rclone deletefile "$REMOTE/$f"; done
+            log "Remote rotation: removed $((remote_count - RETENTION_DAYS)) old backup(s) from Drive, keeping $RETENTION_DAYS daily"
+        fi
+    fi
+done
+fi
+
+# ── 5. Clean up secrets ──
+unset BW_PASSWORD
+unset BW_PASS_TEMP
+
+# ── 6. Summary ──
+local_remaining=$(ls -1 "$BACKUP_DIR"/bitwarden_*.{json,zip} 2>/dev/null | wc -l || echo 0)
+if [ "${SKIP_UPLOAD:-0}" = "1" ]; then remote_remaining="skipped"; else remote_remaining=$(rclone ls "$REMOTE" 2>/dev/null | grep "bitwarden_" | wc -l || echo 0); fi
+log "Backup complete — $local_remaining local, $remote_remaining remote (retention: $RETENTION_DAYS days)"

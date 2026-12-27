@@ -104,3 +104,33 @@ ls -la ~/dev/07-security-vaultwarden-backup/*.log 2>/dev/null || true
 ## License
 
 MIT — for personal/home-lab use. Not for production secrets storage.
+## k8s CronJob (2026-12-13)
+
+The backup now also runs as a Kubernetes CronJob (`vaultwarden-backup`, daily
+03:30 Europe/Brussels, chart: `08-infra-k3s/helm-charts/charts/vaultwarden/templates/cronjob.yaml`,
+image `vaultwarden-backup:2026-12-13` built from the `Dockerfile` in this folder and
+imported into k3s containerd). Secrets come from the `vaultwarden-backup-secrets`
+k8s Secret (BW_* + SMTP_* + ALERT_TO); the rclone config comes from the optional
+`vaultwarden-backup-rclone` Secret (key `rclone.conf`). Failure sends an email
+alert via `alert.py` using the existing Gmail SMTP settings. Host cron is no
+longer used.
+
+The CronJob ships **suspended** until the Google Drive remote is authorized:
+
+```bash
+# On a machine with a browser:
+rclone authorize "drive"
+# On the Pi, create the remote config with the token from the step above:
+rclone config create google-drive drive token '<paste-token-json>'
+rclone lsf google-drive:/key/vaultwarden
+kubectl create secret generic vaultwarden-backup-rclone \
+  --from-file=rclone.conf=$HOME/.config/rclone/rclone.conf \
+  --dry-run=client -o yaml | kubectl apply -f -
+# Test, then enable:
+kubectl create job --from=cronjob/vaultwarden-backup vaultwarden-backup-test
+kubectl patch cronjob vaultwarden-backup -p '{"spec":{"suspend":false}}'
+# Also set backup.suspend: false in the vaultwarden chart values.yaml
+```
+
+`SKIP_UPLOAD=1` runs export+encrypt locally without Drive (used for testing).
+Retention is keep-7 (daily); GFS weekly/monthly is not implemented.

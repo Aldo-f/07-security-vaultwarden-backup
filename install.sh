@@ -54,13 +54,12 @@ check_prereqs() {
         log "rclone remotes: $(rclone listremotes | tr '\n' ' ')"
     fi
 
-    PASS_FILE="${PASS_FILE:-$PASS_FILE_DEFAULT}"
+    PASS_FILE="${PROJECT_DIR}/.env"
     if [ ! -f "$PASS_FILE" ]; then
-        log "WARNING: Password file missing at $PASS_FILE"
-        log "         Create with: echo 'master-password' > $PASS_FILE && chmod 600 $PASS_FILE"
-        log "         (do NOT add this file to git)"
+        log "WARNING: .env file missing at $PASS_FILE"
+        log "         Create with: BW_SERVER_URL=... and BW_PASSWORD=..."
     else
-        log "Password file OK: $PASS_FILE (perms: $(stat -c '%a' $PASS_FILE))"
+        log ".env file OK: $PASS_FILE (perms: $(stat -c '%a' $PASS_FILE))"
     fi
 }
 

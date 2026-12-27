@@ -1,0 +1,7 @@
+FROM alpine:3.22
+RUN apk add --no-cache bash python3 jq p7zip rclone ca-certificates tzdata
+WORKDIR /app
+COPY vaultwarden-backup.sh export_vault.py alert.py entrypoint.sh /app/
+RUN chmod +x /app/*.sh
+ENV TZ=Europe/Brussels BACKUP_DIR=/backups SKIP_UPLOAD=0
+ENTRYPOINT ["/app/entrypoint.sh"]
